@@ -10,6 +10,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
@@ -218,12 +219,13 @@ def submit_setup(request):
     except SetupError as exc:
         return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-    today = date.today()
+    today = timezone.localdate()
 
     with transaction.atomic():
         # setup_completed is still False, so any earners/incomes/bills that exist
         # are leftovers from testing. Start clean (cascades to income + bills).
         Earner.objects.filter(household=household).delete()
+        BudgetItem.objects.filter(household=household).delete()
 
         # total members is derived: every earner + every dependent
         household.no_of_earners = len(earners)
@@ -270,6 +272,7 @@ def submit_setup(request):
                 or ItemCategory.objects.create(category_desc=b['category'])
             )
             item = BudgetItem.objects.create(
+                household=household,
                 category=category,
                 item_desc=b['name'],
                 due_day=b['due_day'],

@@ -1,4 +1,4 @@
-from datetime import date
+from django.utils import timezone
 from rest_framework import serializers
 
 from .models import (
@@ -57,6 +57,29 @@ class HouseholdSerializer(serializers.ModelSerializer):
             'created_at',
             'last_login',
         ]
+        extra_kwargs = {
+            name: {'min_value': 0}
+            for name in (
+                'total_members', 'no_of_earners', 'no_of_dependents',
+                'no_of_children', 'no_of_seniors',
+                'daily_food_expense_min', 'daily_food_expense_max',
+                'daily_transport_expense_min', 'daily_transport_expense_max',
+                'survival_threshold_min', 'survival_threshold_max',
+            )
+        }
+
+    def validate(self, attrs):
+        pairs = (
+            ('daily_food_expense_min', 'daily_food_expense_max'),
+            ('daily_transport_expense_min', 'daily_transport_expense_max'),
+            ('survival_threshold_min', 'survival_threshold_max'),
+        )
+        for low, high in pairs:
+            a = attrs.get(low, getattr(self.instance, low, None))
+            b = attrs.get(high, getattr(self.instance, high, None))
+            if a is not None and b is not None and a > b:
+                raise serializers.ValidationError({high: f'Must not be lower than {low}.'})
+        return attrs
 
 
 # ============================================================
@@ -121,9 +144,16 @@ class IncomeSerializer(serializers.ModelSerializer):
             'frequency_desc',
         ]
 
+    def validate_range_amount(self, value):
+        from .risk import _parse_range  # imported here to avoid a circular import
+        try:
+            _parse_range(value)
+        except Exception:
+            raise serializers.ValidationError('Enter a valid amount, for example 15000 or 12000-18000.')
+        return value
+
     def get_earner_name(self, obj):
         return f"{obj.earner.earner_fname} {obj.earner.earner_lname}"
-
     def get_frequency_desc(self, obj):
         return (
             obj.income_frequency.frequency_desc
@@ -175,6 +205,8 @@ class BudgetItemSerializer(serializers.ModelSerializer):
         ]
 
     def validate_due_day(self, value):
+        if value is None:  # due_day is optional; None must not reach the comparison below
+            return value
         if value < 1 or value > 31:
             raise serializers.ValidationError(
                 'due_day must be between 1 and 31.'
@@ -227,7 +259,35 @@ class BudgetAllocationSerializer(serializers.ModelSerializer):
     is_deferred = serializers.SerializerMethodField()
 
     def get_is_deferred(self, obj):
-        return bool(obj.deferred_until and obj.deferred_until >= date.today())
+        return bool(obj.deferred_until and obj.deferred_until >= timezone.localdate())
+
+    def validate_amount(self, value):
+        if value is not None and value < 0:
+            raise serializers.ValidationError('amount cannot be negative.')
+        return value
+
+    def validate_budget_amount_range(self, value):
+        # A value the risk calculation cannot read would break every risk and summary screen.
+        from .risk import _parse_range  # imported here to avoid a circular import
+        try:
+            _parse_range(value)
+        except Exception:
+            raise serializers.ValidationError('Enter a valid amount, for example 1500 or 1200-1800.')
+        return value
+
+    def create(self, validated_data):
+        if validated_data.get('is_paid'):
+            validated_data['paid_date'] = timezone.localdate()
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        # paid_date is read-only, so keep it in step with is_paid here.
+        if 'is_paid' in validated_data:
+            if validated_data['is_paid'] and not instance.is_paid:
+                validated_data['paid_date'] = timezone.localdate()
+            elif not validated_data['is_paid']:
+                validated_data['paid_date'] = None
+        return super().update(instance, validated_data)
 
     class Meta:
         model = BudgetAllocation

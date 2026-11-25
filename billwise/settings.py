@@ -22,7 +22,20 @@ SECRET_KEY = os.getenv('SECRET_KEY')
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.getenv('DEBUG') == 'True'
 
-ALLOWED_HOSTS = ['*', 'billwise-backend-production.up.railway.app']
+ALLOWED_HOSTS = [
+    'billwise-backend-production.up.railway.app',
+    'healthcheck.railway.app',
+    'localhost',
+    '127.0.0.1',
+]
+# Any extra host (for example a custom domain), comma separated, set as a Railway variable.
+ALLOWED_HOSTS += [h.strip() for h in os.getenv('EXTRA_ALLOWED_HOSTS', '').split(',') if h.strip()]
+if DEBUG:
+    ALLOWED_HOSTS = ['*']  # local testing, e.g. from a phone on the same Wi-Fi
+
+# Needed behind Railway's HTTPS proxy (Django admin login).
+CSRF_TRUSTED_ORIGINS = ['https://billwise-backend-production.up.railway.app']
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
 
 # Application definition
@@ -128,7 +141,7 @@ AUTH_PASSWORD_VALIDATORS = [
 
 # Internationalization
 LANGUAGE_CODE = 'en-us'
-TIME_ZONE = 'UTC'
+TIME_ZONE = 'Asia/Manila'  # "today" for due dates and reminders is Philippine time
 USE_I18N = True
 USE_TZ = True
 

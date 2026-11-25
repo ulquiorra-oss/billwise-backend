@@ -248,6 +248,17 @@ class Biller(models.Model):
 class BudgetItem(models.Model):
     item_id = models.AutoField(primary_key=True)
 
+    # Owner of this item. Every query on BudgetItem must filter by it,
+    # otherwise one household could read, change or delete another's items.
+    household = models.ForeignKey(
+        Household,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        db_column='household_id',
+        related_name='budget_items'
+    )
+
     category = models.ForeignKey(
         ItemCategory,
         on_delete=models.SET_NULL,

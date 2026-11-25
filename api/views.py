@@ -1,10 +1,9 @@
-from datetime import date
 from decimal import Decimal
-import os
-import requests
 import logging
 
-from rest_framework.decorators import api_view, permission_classes, parser_classes
+from django.utils import timezone
+from rest_framework.decorators import api_view, permission_classes, parser_classes, throttle_classes
+from rest_framework.throttling import UserRateThrottle
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser
@@ -38,40 +37,29 @@ from .serializers import (
 logger = logging.getLogger(__name__)
 
 # ============================================================
-# EMAIL HELPER (GOOGLE APPS SCRIPT)
+# SMALL HELPERS
 # ============================================================
 
-def send_otp_email_via_google(to_email, otp_code, subject="Your BillWise Code"):
-    """Send OTP via Google Apps Script to bypass Railway SMTP block."""
-    web_app_url = os.environ.get('GOOGLE_SCRIPT_URL')
-    secret_token = os.environ.get('GOOGLE_SCRIPT_TOKEN')
-    
-    if not web_app_url or not secret_token:
-        logger.error("Google Script URL or Token is missing in environment variables.")
-        return False
-        
-    body = f"Hi,\n\nYour BillWise verification code is: {otp_code}\n\nThis code expires in 5 minutes."
-    
-    payload = {
-        "token": secret_token,
-        "to": to_email,
-        "subject": subject,
-        "body": body
-    }
-    
+class ScanRateThrottle(UserRateThrottle):
+    """Each logged-in household may scan at most 30 files a day (protects the Claude credit)."""
+    scope = 'scan'
+    rate = '30/day'
+
+
+def _owns_item(household, item_id):
+    """True when item_id is a BudgetItem that belongs to this household."""
     try:
-        response = requests.post(web_app_url, json=payload, timeout=15)
-        response.raise_for_status()
-        result = response.json()
-        
-        if result.get("success"):
-            return True
-        else:
-            logger.error(f"Google Script error: {result.get('error')}")
-            return False
-            
-    except Exception as e:
-        logger.exception("Failed to send email via Google Script")
+        return BudgetItem.objects.filter(pk=item_id, household=household).exists()
+    except (TypeError, ValueError):
+        return False
+
+
+def _valid_range(value):
+    """True when value can be read as an income / bill amount (e.g. 15000 or 12000-18000)."""
+    try:
+        _parse_range(value)
+        return True
+    except Exception:
         return False
 
 
@@ -277,7 +265,7 @@ def create_income(request):
 
     try:
         earner = Earner.objects.get(earner_id=data['earner'], household=household)
-    except Earner.DoesNotExist:
+    except (Earner.DoesNotExist, ValueError, TypeError):
         return Response(
             {'error': 'Earner not found in your household'},
             status=status.HTTP_404_NOT_FOUND
@@ -285,25 +273,35 @@ def create_income(request):
 
     try:
         frequency = IncomeFrequency.objects.get(frequency_id=data['income_frequency'])
-    except IncomeFrequency.DoesNotExist:
+    except (IncomeFrequency.DoesNotExist, ValueError, TypeError):
         return Response(
             {'error': 'Invalid income_frequency'},
             status=status.HTTP_400_BAD_REQUEST
         )
 
-    income = Income.objects.create(
-        earner=earner,
-        income_frequency=frequency,
-        range_amount=data['range_amount'],
-        income_startdate=data['income_startdate'],
-        next_payday=data['next_payday'],
-    )
+    if not _valid_range(data['range_amount']):
+        return Response(
+            {'error': 'range_amount is not a valid amount'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
 
-    serializer = IncomeSerializer(income)
+    # The serializer checks the dates and lengths, so bad input gives a 400 instead of a 500.
+    serializer = IncomeSerializer(data={
+        'earner': earner.earner_id,
+        'income_frequency': frequency.frequency_id,
+        'range_amount': data['range_amount'],
+        'income_startdate': data['income_startdate'],
+        'next_payday': data['next_payday'],
+    })
+
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    income = serializer.save()
 
     return Response({
         'message': 'Income created successfully',
-        'income': serializer.data
+        'income': IncomeSerializer(income).data
     }, status=status.HTTP_201_CREATED)
 
 
@@ -348,7 +346,7 @@ def update_income(request, income_id):
         try:
             new_earner = Earner.objects.get(earner_id=data['earner'], household=household)
             income.earner = new_earner
-        except Earner.DoesNotExist:
+        except (Earner.DoesNotExist, ValueError, TypeError):
             return Response(
                 {'error': 'Earner not found in your household'},
                 status=status.HTTP_404_NOT_FOUND
@@ -358,23 +356,33 @@ def update_income(request, income_id):
         try:
             new_freq = IncomeFrequency.objects.get(frequency_id=data['income_frequency'])
             income.income_frequency = new_freq
-        except IncomeFrequency.DoesNotExist:
+        except (IncomeFrequency.DoesNotExist, ValueError, TypeError):
             return Response(
                 {'error': 'Invalid income_frequency'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-    for field in ['range_amount', 'income_startdate', 'next_payday']:
-        if field in data:
-            setattr(income, field, data[field])
+    if 'range_amount' in data and not _valid_range(data['range_amount']):
+        return Response(
+            {'error': 'range_amount is not a valid amount'},
+            status=status.HTTP_400_BAD_REQUEST
+        )
 
-    income.save()
+    payload = {
+        f: data[f]
+        for f in ['range_amount', 'income_startdate', 'next_payday']
+        if f in data
+    }
+    serializer = IncomeSerializer(income, data=payload, partial=True)
 
-    serializer = IncomeSerializer(income)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    income = serializer.save()
 
     return Response({
         'message': 'Income updated successfully',
-        'income': serializer.data
+        'income': IncomeSerializer(income).data
     }, status=status.HTTP_200_OK)
 
 
@@ -438,7 +446,9 @@ def create_category(request):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def list_budget_items(request):
-    budget_items = BudgetItem.objects.select_related('category').order_by('item_id')
+    budget_items = BudgetItem.objects.filter(
+        household=request.user
+    ).select_related('category').order_by('item_id')
     serializer = BudgetItemSerializer(budget_items, many=True)
 
     return Response({
@@ -453,7 +463,7 @@ def create_budget_item(request):
     serializer = BudgetItemSerializer(data=request.data)
 
     if serializer.is_valid():
-        budget_item = serializer.save()
+        budget_item = serializer.save(household=request.user)
 
         return Response({
             'message': 'Budget item created successfully',
@@ -467,7 +477,7 @@ def create_budget_item(request):
 @permission_classes([IsAuthenticated])
 def update_budget_item(request, item_id):
     try:
-        budget_item = BudgetItem.objects.get(item_id=item_id)
+        budget_item = BudgetItem.objects.get(item_id=item_id, household=request.user)
     except BudgetItem.DoesNotExist:
         return Response(
             {'error': 'Budget item not found'},
@@ -491,7 +501,7 @@ def update_budget_item(request, item_id):
 @permission_classes([IsAuthenticated])
 def delete_budget_item(request, item_id):
     try:
-        budget_item = BudgetItem.objects.get(item_id=item_id)
+        budget_item = BudgetItem.objects.get(item_id=item_id, household=request.user)
     except BudgetItem.DoesNotExist:
         return Response(
             {'error': 'Budget item not found'},
@@ -523,6 +533,12 @@ def create_bill(request):
     except Income.DoesNotExist:
         return Response(
             {'error': 'Income not found for this household.'},
+            status=status.HTTP_404_NOT_FOUND
+        )
+
+    if not _owns_item(household, request.data.get('item')):
+        return Response(
+            {'error': 'Item not found for this household.'},
             status=status.HTTP_404_NOT_FOUND
         )
 
@@ -610,6 +626,14 @@ def confirm_bill(request, allocation_id):
 
     data = request.data.copy()
     data['is_confirmed'] = True
+
+    # A bill may not be moved to another household's income or item.
+    data.pop('income', None)
+    if 'item' in data and not _owns_item(household, data.get('item')):
+        return Response(
+            {'error': 'Item not found for this household.'},
+            status=status.HTTP_404_NOT_FOUND
+        )
 
     serializer = BudgetAllocationSerializer(bill, data=data, partial=True)
 
@@ -846,6 +870,7 @@ def prioritized_bills(request):
 # ============================================================
 
 @api_view(['POST'])
+@throttle_classes([ScanRateThrottle])
 @permission_classes([IsAuthenticated])
 @parser_classes([MultiPartParser, FormParser])
 def scan_bill(request):
@@ -880,9 +905,10 @@ def scan_bill(request):
 
     try:
         extracted = scan_bill_image(uploaded_file, is_pdf=is_pdf)
-    except Exception as e:
+    except Exception:
+        logger.exception('Bill scan failed')
         return Response(
-            {'error': f'OCR failed: {str(e)}'},
+            {'error': 'Could not read this file. Try a clearer photo or enter the bill manually.'},
             status=status.HTTP_500_INTERNAL_SERVER_ERROR
         )
 
@@ -936,7 +962,7 @@ def _compute_risk_for_household(household):
     alloc_max = Decimal('0')
 
     for b in bills:
-        if b.deferred_until and b.deferred_until >= date.today():
+        if b.deferred_until and b.deferred_until >= timezone.localdate():
             continue  # planned for after payday; counts again once that payday has passed
         lo, hi = _parse_range(b.budget_amount_range)
         alloc_min += lo
@@ -1092,7 +1118,7 @@ def budget_allocation_summary(request):
 def list_notifications(request):
     """Return due date reminders and risk alerts for the household."""
     household = request.user
-    today = date.today()
+    today = timezone.localdate()
     alerts = []
 
     bills = BudgetAllocation.objects.filter(

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 from django.conf import settings
 from django.db import transaction, IntegrityError
+from django.utils import timezone as dj_timezone  # `timezone` above is datetime.timezone (used for UTC)
 from rest_framework import status
 from rest_framework.decorators import api_view, authentication_classes, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -166,6 +167,15 @@ def _parse_money(value, allow_zero=False):
     return amount.quantize(Decimal('0.01'))
 
 
+def _as_bool(value, default=True):
+    """Read a true/false value that may arrive as a real boolean or as text like "false"."""
+    if value is None or value == '':
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ('false', '0', 'no', 'off')
+    return bool(value)
+
+
 def _end_of_month(d):
     return date(d.year, d.month, monthrange(d.year, d.month)[1])
 
@@ -198,7 +208,7 @@ def get_default_income(household):
             or IncomeFrequency.objects.create(frequency_desc='Monthly')
         )
 
-        today = date.today()
+        today = dj_timezone.localdate()
         return Income.objects.create(
             earner=earner,
             income_frequency=frequency,
@@ -276,6 +286,7 @@ def quick_add_bill(request):
             or ItemCategory.objects.create(category_desc=label)
         )
         item = BudgetItem.objects.create(
+            household=household,
             category=category,
             item_desc=name[:255],
             due_day=due.day,
@@ -294,10 +305,11 @@ def quick_add_bill(request):
             is_confirmed=True,
         )
 
-        priority, classification = classify_bill(bill)
+        priority, classification, rule, _reason = classify_bill(bill)
         bill.priority_level = priority
         bill.budget_classification = classification
-        bill.save(update_fields=['priority_level', 'budget_classification'])
+        bill.rule_applied = rule
+        bill.save(update_fields=['priority_level', 'budget_classification', 'rule_applied'])
 
     return Response(BudgetAllocationSerializer(bill).data, status=status.HTTP_201_CREATED)
 
@@ -322,7 +334,7 @@ def pay_bill(request, allocation_id):
         is_paid = is_paid.strip().lower() not in ('false', '0', 'no', '')
 
     bill.is_paid = bool(is_paid)
-    bill.paid_date = date.today() if bill.is_paid else None
+    bill.paid_date = dj_timezone.localdate() if bill.is_paid else None
     bill.save(update_fields=['is_paid', 'paid_date'])
 
     return Response(BudgetAllocationSerializer(bill).data, status=status.HTTP_200_OK)
@@ -407,7 +419,7 @@ def preview_priority(request):
             grace = max(0, int(d.get('grace_period_days') or 0))
         except (TypeError, ValueError):
             grace = 0
-        penalty = bool(d.get('penalty_classification', True))
+        penalty = _as_bool(d.get('penalty_classification'), True)
 
     _, start, end = _period_for(due)
     stand_in = SimpleNamespace(
