@@ -690,7 +690,7 @@ def login(request):
 @authentication_classes([])
 @permission_classes([AllowAny])
 def google_login(request):
-    """Validate Google identity and send an OTP before issuing JWT tokens."""
+    """Validate the Google identity and sign in (no OTP: Google already verified the email)."""
     if rate_limit_exceeded('google_login', request, GOOGLE_LOGIN_PER_IP_PER_HOUR):
         return too_many_requests()
 
@@ -752,86 +752,70 @@ def google_login(request):
             status=status.HTTP_401_UNAUTHORIZED,
         )
 
-    # Only a valid Google token gets this far, so it is safe to spend email quota here.
-    if email_quota_reached():
-        return emails_unavailable()
-
     first_name = (google_data.get('given_name') or '')[:100]
     last_name = (google_data.get('family_name') or '')[:100]
-    otp = f'{secrets.randbelow(1_000_000):06d}'
     now = timezone.now()
 
-    # Preserve old records and invalidate older unused challenges.
+    # Google already verified this email (and runs its own security checks),
+    # so no OTP is needed here. Find or create the household and sign in.
     with transaction.atomic():
-        list(
-            GoogleOTPVerification.objects
+        household = (
+            Household.objects
             .select_for_update()
-            .filter(email__iexact=email, consumed_at__isnull=True)
-            .values_list('challenge_id', flat=True)
+            .filter(email__iexact=email)
+            .first()
         )
+        created = False
 
-        GoogleOTPVerification.objects.filter(
-            email__iexact=email,
-            consumed_at__isnull=True,
-        ).update(expires_at=now)
+        if household is None:
+            try:
+                with transaction.atomic():
+                    household = Household.objects.create(
+                        first_name=first_name,
+                        last_name=last_name,
+                        email=email,
+                        password=make_password(secrets.token_urlsafe(32)),
+                        email_verified=True,
+                        total_members=0,
+                        no_of_earners=0,
+                        no_of_dependents=0,
+                        housing_type='',
+                        daily_food_expense_min=0,
+                        daily_food_expense_max=0,
+                        daily_transport_expense_min=0,
+                        daily_transport_expense_max=0,
+                        survival_threshold_min=0,
+                        survival_threshold_max=0,
+                    )
+                    created = True
+            except IntegrityError:
+                household = Household.objects.filter(email__iexact=email).first()
+                if household is None:
+                    raise
 
-        challenge = GoogleOTPVerification.objects.create(
-            email=email,
-            first_name=first_name,
-            last_name=last_name,
-            otp_hash=make_password(otp),
-            expires_at=now + timedelta(minutes=5),
-            last_sent_at=now,
-        )
-
-    try:
-        sent = send_mail(
-            subject='Your BillWise verification code',
-            message=(
-                f'Your BillWise verification code is {otp}. '
-                'It expires in 5 minutes. '
-                'If you did not request this code, ignore this email.'
-            ),
-            from_email=settings.DEFAULT_FROM_EMAIL,
-            recipient_list=[email],
-            fail_silently=False,
-        )
-    except Exception:
-        logger.exception(
-            'Google OTP email delivery failed for challenge_id=%s',
-            challenge.challenge_id,
-        )
-        sent = 0
-
-    if sent != 1:
-        GoogleOTPVerification.objects.filter(
-            challenge_id=challenge.challenge_id,
-            consumed_at__isnull=True,
-        ).update(expires_at=timezone.now())
-
-        return Response(
-            {
-                'error': (
-                    'Could not send the verification email. '
-                    'Please try again later.'
-                )
-            },
-            status=status.HTTP_503_SERVICE_UNAVAILABLE,
-        )
-
-    local, separator, domain = email.partition('@')
-    masked_email = (
-        f'{local[:1]}***@{domain}' if separator else '***'
-    )
+        household.email_verified = True
+        household.last_login = now
+        household.save(update_fields=['email_verified', 'last_login'])
+        tokens = get_tokens_for_user(household)
 
     return Response(
         {
-            'message': 'Verification code sent. Enter it to continue.',
-            'otp_required': True,
-            'challenge_id': str(challenge.challenge_id),
-            'email': masked_email,
-            'expires_in': 300,
-            'resend_after': 60,
+            'message': (
+                'Account created with Google' if created
+                else 'Google sign-in successful'
+            ),
+            'otp_required': False,
+            'household_id': household.household_id,
+            'first_name': household.first_name,
+            'last_name': household.last_name,
+            'email': household.email,
+            'user': {
+                'household_id': household.household_id,
+                'email': household.email,
+                'first_name': household.first_name,
+                'last_name': household.last_name,
+            },
+            'tokens': tokens,
         },
         status=status.HTTP_200_OK,
     )
