@@ -731,19 +731,21 @@ def classify_bill(bill, period_end=_NOT_GIVEN):
     ).lower() if bill.item and bill.item.category else ''
 
     # ---- Category group detection ----
+    # The app's categories (GCash-style) are on the first line of each group; the older names after them
+    # still work, so bills saved before the rename keep their classification.
     essential_categories = {
-        'utilities', 'housing', 'loans', 'transportation',
-        'electricity', 'water', 'gas', 'rent',
+        'electricity', 'water', 'real estate', 'loans', 'credit cards',
+        'utilities', 'housing', 'gas', 'rent', 'loan',
     }
     # Insurance: a late payment brings a penalty or a lapse in coverage, but no service is cut off,
     # which is the paper's definition of an important but non-essential bill.
     important_categories = {
-        'communication', 'education',
-        'internet', 'subscription', 'phone', 'mobile', 'cable', 'insurance',
+        'cable/internet', 'telecoms', 'insurance', 'healthcare', 'schools', 'transportation',
+        'communication', 'education', 'internet', 'subscription', 'phone', 'mobile', 'cable',
     }
     discretionary_categories = {
-        'food', 'personal', 'other',
-        'groceries', 'grocery', 'shopping', 'entertainment',
+        'others',
+        'food', 'personal', 'other', 'groceries', 'grocery', 'shopping', 'entertainment',
     }
 
     if category_desc in essential_categories:
@@ -752,10 +754,11 @@ def classify_bill(bill, period_end=_NOT_GIVEN):
         bill_type = 'important'
     elif category_desc in discretionary_categories:
         bill_type = 'discretionary'
-    elif any(kw in item_desc for kw in ['electricity', 'water', 'rent', 'loan', 'gas']):
+    elif any(kw in item_desc for kw in ['electricity', 'water', 'rent', 'loan', 'gas', 'credit card', 'amortization']):
         bill_type = 'essential'
     elif any(kw in item_desc for kw in ['internet', 'subscription', 'subscribe',
-                                        'wifi', 'cable', 'phone', 'mobile', 'insurance']):
+                                        'wifi', 'cable', 'phone', 'mobile', 'insurance',
+                                        'tuition', 'school', 'hospital', 'medical', 'school service']):
         bill_type = 'important'
     elif any(kw in item_desc for kw in ['groceries', 'grocery',
                                         'shopping', 'entertainment']):

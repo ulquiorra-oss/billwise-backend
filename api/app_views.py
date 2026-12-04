@@ -132,12 +132,12 @@ def refresh_token(request):
 CATEGORY_LABELS = {
     'electricity': 'Electricity',
     'water': 'Water',
-    'internet': 'Internet',
-    'rent': 'Rent',
+    'internet': 'Cable/Internet',
+    'rent': 'Real Estate',
     'insurance': 'Insurance',
-    'loan': 'Loan',
-    'phone': 'Phone',
-    'other': 'Other',
+    'loan': 'Loans',
+    'phone': 'Telecoms',
+    'other': 'Others',
 }
 
 # key -> (penalty_classification, grace_period_days)
@@ -403,7 +403,7 @@ def preview_priority(request):
         return Response({'error': 'A valid due date is required.'}, status=status.HTTP_400_BAD_REQUEST)
 
     name = str(d.get('item_desc') or '').strip()
-    category = str(d.get('category') or 'Other').strip() or 'Other'
+    category = str(d.get('category') or 'Others').strip() or 'Others'
 
     biller = None
     try:

@@ -11,8 +11,8 @@ Columns:  name, category, city, keywords, grace_period_days, has_penalty, rules_
 import csv
 
 CATEGORIES = [
-    'Electricity', 'Water', 'Rent', 'Loan', 'Internet', 'Subscription',
-    'Groceries', 'Shopping', 'Entertainment', 'Insurance', 'Phone', 'Other',
+    'Electricity', 'Water', 'Real Estate', 'Loans', 'Credit Cards', 'Cable/Internet', 'Telecoms',
+    'Insurance', 'Healthcare', 'Schools', 'Transportation', 'Others',
 ]
 DEFAULT_CITY = 'Cagayan de Oro'
 

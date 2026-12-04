@@ -70,6 +70,26 @@ class RuleTwoTests(SimpleTestCase):
         self.assertEqual(result[2], 'Overdue')
 
 
+@mock.patch('api.views.timezone.localdate', return_value=date(2026, 12, 4))
+class CategoryGroupTests(SimpleTestCase):
+    """The GCash-style categories, and the old names they replaced, land in the right rule group."""
+
+    def rule(self, category):
+        return classify_bill(bill(category, date(2026, 12, 10)), period_end=date(2026, 12, 15))[:3]
+
+    def test_essential(self, _):
+        for c in ['Electricity', 'Water', 'Real Estate', 'Loans', 'Credit Cards', 'Rent', 'Loan']:
+            self.assertEqual(self.rule(c), ('High', 'Non-deferrable', 'Rule 1'), c)
+
+    def test_important(self, _):
+        for c in ['Cable/Internet', 'Telecoms', 'Insurance', 'Healthcare', 'Schools', 'Transportation', 'Subscription', 'Phone']:
+            self.assertEqual(self.rule(c), ('Medium', 'Deferrable', 'Rule 3 (no grace)'), c)
+
+    def test_discretionary(self, _):
+        for c in ['Others', 'Other', 'Shopping', 'Entertainment']:
+            self.assertEqual(self.rule(c), ('Medium', 'Deferrable', 'Rule 4b'), c)
+
+
 class RiskRuleTests(SimpleTestCase):
     def risk(self, remaining, need, overdue=None):
         return assess_financial_risk(remaining, remaining, 0, 0, need, need, 1, overdue)['label']

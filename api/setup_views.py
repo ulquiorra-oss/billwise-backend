@@ -172,7 +172,7 @@ def _parse_bills(items):
 
         bills.append({
             'name': name[:255],
-            'category': str(b.get('category') or 'Other').strip() or 'Other',
+            'category': str(b.get('category') or 'Others').strip() or 'Others',
             'due_day': due_day,
             'due_date': due_date,
             'grace': grace,
