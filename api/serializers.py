@@ -405,6 +405,12 @@ class RiskAssessmentSerializer(serializers.Serializer):
     label = serializers.CharField()
     # STABLE / AT RISK / CRITICAL
 
+    overdue_bills = serializers.ListField(child=serializers.DictField(), required=False)
+    # unpaid bills already past their due date (Step 4)
+
+    overdue_reason = serializers.CharField(allow_null=True, required=False)
+    # e.g. "CEPALCO is 28 days overdue. Pay overdue bills first."
+
     next_payday = serializers.DateField(
         allow_null=True
     )

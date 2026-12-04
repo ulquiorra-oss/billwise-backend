@@ -723,6 +723,20 @@ def classify_bill(bill):
         and bill.budget_start_date <= due_date <= bill.budget_end_date
     )
 
+    # Overdue exception: an essential bill that is already past its due date and unpaid is urgent
+    # no matter which pay period it falls in or how long its grace period was.
+    if (
+        bill_type == 'essential'
+        and due_date is not None
+        and due_date < timezone.localdate()
+        and not getattr(bill, 'is_paid', False)
+    ):
+        return (
+            'High', 'Non-deferrable', 'Overdue',
+            'This essential bill is already past its due date. '
+            'Pay it as soon as possible to avoid penalties or disconnection.'
+        )
+
     # ==========================================================
     # ESSENTIAL CATEGORY
     # ==========================================================
@@ -953,16 +967,28 @@ def _compute_risk_for_household(household):
         if inc_payday and (next_payday is None or inc_payday < next_payday):
             next_payday = inc_payday
 
+    # Paid bills no longer need budget, so only unpaid ones count (Step 1).
     bills = BudgetAllocation.objects.filter(
         income__earner__household=household,
         is_confirmed=True,
-    )
+        is_paid=False,
+    ).select_related('item')
 
     alloc_min = Decimal('0')
     alloc_max = Decimal('0')
+    today = timezone.localdate()
+    overdue_bills = []
 
     for b in bills:
-        if b.deferred_until and b.deferred_until >= timezone.localdate():
+        # Step 4 input: unpaid bills already past their due date. Checked before the deferral
+        # skip so a deferred-but-overdue bill is still reported.
+        if b.actual_due_date and b.actual_due_date < today:
+            overdue_bills.append({
+                'name': (b.item.item_desc if b.item else None) or 'A bill',
+                'days_overdue': (today - b.actual_due_date).days,
+                'priority': b.priority_level,
+            })
+        if b.deferred_until and b.deferred_until >= today:
             continue  # planned for after payday; counts again once that payday has passed
         lo, hi = _parse_range(b.budget_amount_range)
         alloc_min += lo
@@ -982,6 +1008,7 @@ def _compute_risk_for_household(household):
             household.daily_food_expense_max + household.daily_transport_expense_max
         ),
         days_until_next_payday=days_until,
+        overdue_bills=overdue_bills,
     )
 
     result['next_payday'] = next_payday
@@ -991,7 +1018,7 @@ def _compute_risk_for_household(household):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def assess_risk(request):
-    """Compute financial risk using Chapter III's 3-step formula."""
+    """Compute financial risk using Chapter III's formula (Steps 1-3 plus the Step 4 overdue override)."""
     result = _compute_risk_for_household(request.user)
     return Response(result, status=status.HTTP_200_OK)
 
@@ -1007,13 +1034,17 @@ def get_recommendations(request):
     deferrable_bills = BudgetAllocation.objects.filter(
         income__earner__household=household,
         is_confirmed=True,
+        is_paid=False,
         budget_classification='Deferrable'
     ).select_related('item', 'item__category')
 
     deferred_list = []
     total_freed = Decimal('0')
+    today = timezone.localdate()
 
     for b in deferrable_bills:
+        if b.actual_due_date and b.actual_due_date < today:
+            continue  # overdue bills can't be moved to the next period
         lo, hi = _parse_range(b.budget_amount_range)
         total_freed += lo
 
@@ -1038,12 +1069,14 @@ def get_recommendations(request):
         'activate_deferral': risk_data['label'] in ('AT RISK', 'CRITICAL'),
         'deferrable_bills': deferred_list,
         'estimated_budget_freed': str(total_freed),
+        'overdue_reason': risk_data.get('overdue_reason'),
         'message': (
-            'Your remaining budget may not cover daily expenses until payday. '
-            'Consider deferring the bills below.'
+            (risk_data['overdue_reason'] + ' ' if risk_data.get('overdue_reason') else '')
+            + ('Consider deferring the bills below to free up budget.'
+               if deferred_list else '')
             if risk_data['label'] in ('AT RISK', 'CRITICAL')
             else 'Your current budget looks stable. No action needed.'
-        ),
+        ).strip(),
     }, status=status.HTTP_200_OK)
 
 
@@ -1176,6 +1209,8 @@ def list_notifications(request):
             'severity': 'high' if risk_data['label'] == 'CRITICAL' else 'medium',
             'title': f"Financial status: {risk_data['label']}",
             'message': (
+                (risk_data['overdue_reason'] + ' ') if risk_data.get('overdue_reason') else ''
+            ) + (
                 f"Remaining budget is {risk_data['remaining_budget_min']}. "
                 f"Consider deferring bills."
             ),

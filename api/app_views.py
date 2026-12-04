@@ -368,6 +368,8 @@ def defer_bill(request, allocation_id):
     else:
         if bill.is_paid:
             return Response({'error': 'This bill is already paid.'}, status=status.HTTP_400_BAD_REQUEST)
+        if bill.actual_due_date and bill.actual_due_date < dj_timezone.localdate():
+            return Response({'error': "This bill is already overdue, so it can't be moved. Pay it first."}, status=status.HTTP_400_BAD_REQUEST)
         if bill.budget_classification != 'Deferrable':
             return Response({'error': "This bill can't wait, so it can't be moved."}, status=status.HTTP_400_BAD_REQUEST)
         paydays = [

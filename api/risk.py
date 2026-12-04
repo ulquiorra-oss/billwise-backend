@@ -55,15 +55,18 @@ def assess_financial_risk(
     daily_expense_min,
     daily_expense_max,
     days_until_next_payday,
+    overdue_bills=None,
 ):
     """
-    Implements Steps 1-3 of the risk assessment from Chapter III.
+    Implements Steps 1-4 of the risk assessment from Chapter III.
 
     Args:
         combined_income_min/max         — total household income range
         total_bill_allocations_min/max  — sum of all bill allocations
         daily_expense_min/max           — daily food + transport costs
         days_until_next_payday          — integer days
+        overdue_bills                   — list of dicts {name, days_overdue, priority} for
+                                          unpaid bills already past their due date (Step 4)
 
     Returns:
         dict with intermediate values + final classification.
@@ -104,6 +107,26 @@ def assess_financial_risk(
         color = 'RED'
         label = 'CRITICAL'
 
+    # Step 4 — Overdue bill override.
+    # Steps 1-3 only show whether the household can last until payday; they say nothing about
+    # obligations that were already missed. An unpaid overdue bill can raise the risk level,
+    # never lower it.
+    overdue_bills = overdue_bills or []
+    overdue_reason = None
+    if overdue_bills:
+        worst = max(overdue_bills, key=lambda b: b['days_overdue'])
+        has_high = any(b.get('priority') == 'High' for b in overdue_bills)
+        if has_high or len(overdue_bills) >= 3:
+            risk_level, color, label = 'HIGH RISK', 'RED', 'CRITICAL'
+        elif label == 'STABLE':
+            risk_level, color, label = 'MODERATE RISK', 'AMBER', 'AT RISK'
+        days = worst['days_overdue']
+        overdue_reason = (
+            f"{worst['name']} is {days} day{'s' if days != 1 else ''} overdue"
+            + (f" (+{len(overdue_bills) - 1} more)" if len(overdue_bills) > 1 else "")
+            + ". Pay overdue bills first."
+        )
+
     return {
         'combined_income': inc_max,
         'total_bill_allocations': alloc_max,
@@ -117,4 +140,6 @@ def assess_financial_risk(
         'risk_level': risk_level,
         'color_indicator': color,
         'label': label,
+        'overdue_bills': overdue_bills,
+        'overdue_reason': overdue_reason,
     }
