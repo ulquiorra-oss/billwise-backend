@@ -11,7 +11,7 @@ from rest_framework import status
 
 from .ocr import scan_bill_image
 from .risk import assess_financial_risk, compute_days_until_next_payday, _parse_range
-from .payday import income_next_payday
+from .payday import income_next_payday, current_period_end
 from .biller_views import biller_json, detect_biller
 
 from .models import (
@@ -562,6 +562,7 @@ def create_bill(request):
 @permission_classes([IsAuthenticated])
 def list_bills(request):
     household = request.user
+    refresh_priorities(household)
 
     bills = BudgetAllocation.objects.filter(
         income__earner__household=household
@@ -597,6 +598,8 @@ def bill_detail(request, allocation_id):
         )
 
     if request.method == 'GET':
+        refresh_priorities(household)
+        bill.refresh_from_db()
         serializer = BudgetAllocationSerializer(bill)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -652,7 +655,50 @@ def confirm_bill(request, allocation_id):
 # BILL PRIORITIZATION / RULE ENGINE
 # ============================================================
 
-def classify_bill(bill):
+def household_period_end(household, today=None):
+    """End of the household's current pay period (its next payday after today), or None."""
+    incomes = Income.objects.filter(earner__household=household).select_related('income_frequency')
+    return current_period_end(incomes, today or timezone.localdate())
+
+
+def _bill_period_end(bill):
+    """Current pay period end for a saved bill, found through its income's household."""
+    try:
+        household = bill.income.earner.household
+    except Exception:
+        return None
+    return household_period_end(household)
+
+
+def refresh_priorities(household):
+    """
+    Re-run the rules on the household's unpaid bills and save any that changed.
+
+    Two rules depend on today's date: Rule 2 (is the due date inside the current pay period?)
+    and the Overdue exception. A bill classified last week can be out of date today, so this
+    runs before anything reads priority_level (risk, recommendations, notifications, bill lists).
+    """
+    period_end = household_period_end(household)
+    bills = BudgetAllocation.objects.filter(
+        income__earner__household=household,
+        is_confirmed=True,
+        is_paid=False,
+    ).select_related('item', 'item__category')
+    for bill in bills:
+        priority, classification, rule_id, _reason = classify_bill(bill, period_end=period_end)
+        if (priority, classification, rule_id) != (
+            bill.priority_level, bill.budget_classification, bill.rule_applied
+        ):
+            bill.priority_level = priority
+            bill.budget_classification = classification
+            bill.rule_applied = rule_id
+            bill.save(update_fields=['priority_level', 'budget_classification', 'rule_applied'])
+
+
+_NOT_GIVEN = object()
+
+
+def classify_bill(bill, period_end=_NOT_GIVEN):
     """
     Classifies a bill based on Chapter III rules (Section 3.1.2.2),
     extended to cover combinations the original rules did not address
@@ -671,6 +717,11 @@ def classify_bill(bill):
         Extension C: Important + Penalty + Grace = 0                     -> Medium / Deferrable
         Extension D: Important + No penalty                              -> Low / Deferrable
 
+    The current pay period runs from today up to, but not including, the household's next payday
+    (see payday.current_period_end). period_end is that payday; when it is not given it is looked
+    up through the bill's income. If the household has no payday schedule, the bill's own
+    half-month period is used instead.
+
     Returns:
         tuple: (priority_level, budget_classification, rule_id, reason)
     """
@@ -684,9 +735,11 @@ def classify_bill(bill):
         'utilities', 'housing', 'loans', 'transportation',
         'electricity', 'water', 'gas', 'rent',
     }
+    # Insurance: a late payment brings a penalty or a lapse in coverage, but no service is cut off,
+    # which is the paper's definition of an important but non-essential bill.
     important_categories = {
         'communication', 'education',
-        'internet', 'subscription', 'phone', 'mobile', 'cable',
+        'internet', 'subscription', 'phone', 'mobile', 'cable', 'insurance',
     }
     discretionary_categories = {
         'food', 'personal', 'other',
@@ -702,7 +755,7 @@ def classify_bill(bill):
     elif any(kw in item_desc for kw in ['electricity', 'water', 'rent', 'loan', 'gas']):
         bill_type = 'essential'
     elif any(kw in item_desc for kw in ['internet', 'subscription', 'subscribe',
-                                        'wifi', 'cable', 'phone', 'mobile']):
+                                        'wifi', 'cable', 'phone', 'mobile', 'insurance']):
         bill_type = 'important'
     elif any(kw in item_desc for kw in ['groceries', 'grocery',
                                         'shopping', 'entertainment']):
@@ -716,12 +769,19 @@ def classify_bill(bill):
     penalty = bill.item.penalty_classification
     grace = bill.item.grace_period_days
     due_date = bill.actual_due_date
-    in_period = (
-        due_date is not None
-        and bill.budget_start_date is not None
-        and bill.budget_end_date is not None
-        and bill.budget_start_date <= due_date <= bill.budget_end_date
-    )
+    # Rule 2: does the due date fall within the CURRENT pay period (today up to the next payday)?
+    if period_end is _NOT_GIVEN:
+        period_end = _bill_period_end(bill)
+    if period_end is not None:
+        in_period = due_date is not None and due_date < period_end
+    else:
+        # no payday schedule yet: fall back to the bill's own half-month period
+        in_period = (
+            due_date is not None
+            and bill.budget_start_date is not None
+            and bill.budget_end_date is not None
+            and bill.budget_start_date <= due_date <= bill.budget_end_date
+        )
 
     # Overdue exception: an essential bill that is already past its due date and unpaid is urgent
     # no matter which pay period it falls in or how long its grace period was.
@@ -832,9 +892,10 @@ def prioritize_bills(request):
 
     prioritized_count = 0
     unclassified_count = 0
+    period_end = household_period_end(household)
 
     for bill in bills:
-        priority, classification, rule_id, reason = classify_bill(bill)
+        priority, classification, rule_id, reason = classify_bill(bill, period_end=period_end)
 
         bill.priority_level = priority
         bill.budget_classification = classification
@@ -864,6 +925,7 @@ def prioritize_bills(request):
 @permission_classes([IsAuthenticated])
 def prioritized_bills(request):
     household = request.user
+    refresh_priorities(household)
 
     bills = BudgetAllocation.objects.filter(
         income__earner__household=household,
@@ -957,15 +1019,20 @@ def _compute_risk_for_household(household):
 
     combined_income_min = Decimal('0')
     combined_income_max = Decimal('0')
-    next_payday = None
 
     for inc in incomes:
         lo, hi = _parse_range(inc.range_amount)
         combined_income_min += lo
         combined_income_max += hi
-        inc_payday = income_next_payday(inc)
-        if inc_payday and (next_payday is None or inc_payday < next_payday):
-            next_payday = inc_payday
+
+    today = timezone.localdate()
+    # The current pay period runs from today up to, but not including, the next payday.
+    # On payday itself this is the FOLLOWING payday, so the period that starts today is assessed.
+    next_payday = current_period_end(incomes, today)
+
+    # Priorities depend on today's date (Rule 2, Overdue), so bring them up to date first;
+    # Step 4 reads priority_level.
+    refresh_priorities(household)
 
     # Paid bills no longer need budget, so only unpaid ones count (Step 1).
     bills = BudgetAllocation.objects.filter(
@@ -976,7 +1043,6 @@ def _compute_risk_for_household(household):
 
     alloc_min = Decimal('0')
     alloc_max = Decimal('0')
-    today = timezone.localdate()
     overdue_bills = []
 
     for b in bills:
@@ -988,8 +1054,13 @@ def _compute_risk_for_household(household):
                 'days_overdue': (today - b.actual_due_date).days,
                 'priority': b.priority_level,
             })
-        if b.deferred_until and b.deferred_until >= today:
-            continue  # planned for after payday; counts again once that payday has passed
+        # Step 1 counts only bills due within the current pay period, plus unpaid bills carried
+        # over from earlier periods (overdue). A bill due on or after the next payday belongs to
+        # the next period and is paid from that salary.
+        if next_payday and b.actual_due_date and b.actual_due_date >= next_payday:
+            continue
+        if b.deferred_until and b.deferred_until > today:
+            continue  # moved to the next period; counts again from the day that period begins
         lo, hi = _parse_range(b.budget_amount_range)
         alloc_min += lo
         alloc_max += hi
@@ -1041,10 +1112,13 @@ def get_recommendations(request):
     deferred_list = []
     total_freed = Decimal('0')
     today = timezone.localdate()
+    period_end = risk_data['next_payday']
 
     for b in deferrable_bills:
         if b.actual_due_date and b.actual_due_date < today:
             continue  # overdue bills can't be moved to the next period
+        if period_end and b.actual_due_date and b.actual_due_date >= period_end:
+            continue  # already in the next period: deferring it would free nothing now
         lo, hi = _parse_range(b.budget_amount_range)
         total_freed += lo
 
@@ -1151,6 +1225,7 @@ def budget_allocation_summary(request):
 def list_notifications(request):
     """Return due date reminders and risk alerts for the household."""
     household = request.user
+    refresh_priorities(household)
     today = timezone.localdate()
     alerts = []
 

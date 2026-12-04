@@ -105,8 +105,11 @@ def _infer(kind, stored):
     return None, d - 15, d
 
 
-def income_next_payday(income, today=None):
-    """Next payday for an Income row (None if it has no usable schedule)."""
+def income_next_payday(income, today=None, after_today=False):
+    """
+    Next payday for an Income row (None if it has no usable schedule).
+    after_today=True skips today: on payday itself it gives the following payday.
+    """
     kind = frequency_kind(income.income_frequency.frequency_desc if income.income_frequency else '')
     weekday, d1, d2 = income.payday_weekday, income.payday_day_1, income.payday_day_2
     has_schedule = (weekday is not None) if kind == WEEKLY else (d1 is not None)
@@ -114,4 +117,20 @@ def income_next_payday(income, today=None):
         if income.next_payday is None:
             return None
         weekday, d1, d2 = _infer(kind, income.next_payday)
+    today = today or date.today()
+    if after_today:
+        today = today + timedelta(days=1)
     return next_payday(kind, weekday, d1, d2, today)
+
+
+def current_period_end(incomes, today=None):
+    """
+    End of the household's current pay period: the earliest payday of any earner AFTER today.
+
+    The current pay period runs from today up to, but not including, that payday:
+      - a bill due ON the next payday belongs to the next period (it is paid from that salary);
+      - on payday itself the period that starts today is used, so the end is the following payday.
+    Returns None when no earner has a usable schedule.
+    """
+    days = [p for p in (income_next_payday(i, today, after_today=True) for i in incomes) if p]
+    return min(days) if days else None

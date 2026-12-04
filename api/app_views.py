@@ -35,11 +35,11 @@ from .models import (
     ItemCategory,
     RevokedRefreshToken
 )
-from .payday import income_next_payday
+from .payday import current_period_end, income_next_payday
 from .risk import _parse_range
 from .serializers import BudgetAllocationSerializer
 from .setup_views import _period_for
-from .views import classify_bill
+from .views import classify_bill, household_period_end
 
 
 # ============================================================
@@ -372,15 +372,14 @@ def defer_bill(request, allocation_id):
             return Response({'error': "This bill is already overdue, so it can't be moved. Pay it first."}, status=status.HTTP_400_BAD_REQUEST)
         if bill.budget_classification != 'Deferrable':
             return Response({'error': "This bill can't wait, so it can't be moved."}, status=status.HTTP_400_BAD_REQUEST)
-        paydays = [
-            p for p in (
-                income_next_payday(i)
-                for i in Income.objects.filter(earner__household=request.user).select_related('income_frequency')
-            ) if p
-        ]
-        if not paydays:
+        # Moved until the next pay period begins (the next payday after today).
+        period_end = current_period_end(
+            Income.objects.filter(earner__household=request.user).select_related('income_frequency'),
+            dj_timezone.localdate(),
+        )
+        if period_end is None:
             return Response({'error': 'Set your payday first.'}, status=status.HTTP_400_BAD_REQUEST)
-        bill.deferred_until = min(paydays)
+        bill.deferred_until = period_end
 
     bill.save(update_fields=['deferred_until'])
     return Response(BudgetAllocationSerializer(bill).data, status=status.HTTP_200_OK)
@@ -435,7 +434,7 @@ def preview_priority(request):
         budget_start_date=start,
         budget_end_date=end,
     )
-    priority, classification, rule, reason = classify_bill(stand_in)
+    priority, classification, rule, reason = classify_bill(stand_in, period_end=household_period_end(request.user))
 
     return Response({
         'priority_level': priority,

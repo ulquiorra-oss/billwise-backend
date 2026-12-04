@@ -90,11 +90,9 @@ def assess_financial_risk(
 
     # Step 3 — Risk rules, using the CONSERVATIVE (minimum) remaining budget
     # per Chapter III: "the system uses the minimum value of that range."
-    if total_daily_need_min == 0:
-        risk_level = 'LOW RISK'
-        color = 'GREEN'
-        label = 'STABLE'
-    elif remaining_min > total_daily_need_min:
+    # No shortcut for a zero daily need: the same three rules apply, so a household whose bills
+    # are larger than its income is never shown as Stable.
+    if remaining_min > total_daily_need_min:
         risk_level = 'LOW RISK'
         color = 'GREEN'
         label = 'STABLE'

@@ -259,7 +259,8 @@ class BudgetAllocationSerializer(serializers.ModelSerializer):
     is_deferred = serializers.SerializerMethodField()
 
     def get_is_deferred(self, obj):
-        return bool(obj.deferred_until and obj.deferred_until >= timezone.localdate())
+        # deferred until that payday; counts again from the day the next period begins
+        return bool(obj.deferred_until and obj.deferred_until > timezone.localdate())
 
     def validate_amount(self, value):
         if value is not None and value < 0:

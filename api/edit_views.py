@@ -15,6 +15,7 @@ Every query is scoped to the logged-in household. Changes are applied in one tra
 from datetime import date
 
 from django.db import transaction
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
@@ -325,8 +326,9 @@ def update_ranges_setup(request):
 
 # ---------------------------------------------------------------- bills: add / edit / delete
 
-def _create_bill(income, b, today):
+def _create_bill(household, income, b, today):
     item = BudgetItem.objects.create(
+        household=household,  # every item belongs to its household (see the ERD)
         category=_category(b['category']),
         item_desc=b['name'],
         due_day=b['due_day'],
@@ -365,7 +367,7 @@ def create_setup_bill(request):
         return _bad('Finish your setup before adding bills.')
 
     with transaction.atomic():
-        bill = _create_bill(income, b, date.today())
+        bill = _create_bill(household, income, b, timezone.localdate())
         _classify_and_save(bill)
 
     return Response(BudgetAllocationSerializer(bill).data, status=status.HTTP_201_CREATED)
@@ -392,9 +394,11 @@ def setup_bill_detail(request, allocation_id):
     except SetupError as exc:
         return _bad(str(exc))
 
-    today = date.today()
+    today = timezone.localdate()  # Philippine date, like the rest of the app
     with transaction.atomic():
         item = bill.item
+        if item.household_id is None:
+            item.household = household  # bills added before this fix had no household
         due_changed = item.due_day != b['due_day'] or b['due_date'] is not None
 
         item.item_desc = b['name']
@@ -437,7 +441,7 @@ def update_bill_amounts(request):
                 raise SetupError('Amounts must be greater than 0')
             parsed.append((_int(entry.get('allocation_id'), 'allocation_id', 1), amount))
 
-        today = date.today()
+        today = timezone.localdate()
         with transaction.atomic():
             for allocation_id, amount in parsed:
                 bill = _get_bill(household, allocation_id)
